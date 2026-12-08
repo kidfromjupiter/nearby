@@ -21,14 +21,20 @@
 #include <cerrno>
 #include <cstring>
 #include <functional>
+#include <optional>
 #include <utility>
 #include <unistd.h>
 
+#include "absl/strings/string_view.h"
+#include "absl/time/time.h"
 #include "internal/platform/exception.h"
+#include "internal/platform/service_address.h"
 #include "internal/platform/implementation/linux/stream.h"
 #include "internal/platform/logging.h"
 
 namespace nearby {
+class CancellationFlag;
+
 namespace linux {
 class TCPSocket {
  public:
@@ -52,32 +58,15 @@ class TCPSocket {
   }
   ~TCPSocket() { Close(); }
 
-  static std::optional<TCPSocket> Connect(const std::string& ip_address,
-                                          int port) {
-    int sock = socket(AF_INET, SOCK_STREAM, 0);
-    if (sock < 0) {
-      LOG(ERROR) << __func__
-                 << ": Error opening socket: " << std::strerror(errno);
-      return std::nullopt;
-    }
+  static constexpr absl::Duration kConnectTimeout = absl::Milliseconds(700);
 
-    LOG(INFO) << __func__ << ": Connecting to " << ip_address << ":" << port;
-    struct sockaddr_in addr;
-    addr.sin_addr.s_addr = inet_addr(ip_address.c_str());
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-
-    auto ret =
-        connect(sock, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr));
-    if (ret < 0) {
-      LOG(ERROR) << __func__
-                 << ": Error connecting to socket: " << std::strerror(errno);
-      close(sock);
-      return std::nullopt;
-    }
-
-    return TCPSocket(sock);
-  }
+  static std::optional<TCPSocket> Connect(
+      absl::string_view ip_address, int port,
+      CancellationFlag* cancellation_flag,
+      absl::Duration timeout = kConnectTimeout);
+  static std::optional<TCPSocket> Connect(
+      const ServiceAddress& service_address, CancellationFlag* cancellation_flag,
+      absl::Duration timeout = kConnectTimeout);
 
   InputStream& GetInputStream() { return input_stream_; }
   OutputStream& GetOutputStream() { return output_stream_; }

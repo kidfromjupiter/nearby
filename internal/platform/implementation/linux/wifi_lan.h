@@ -49,12 +49,9 @@ class WifiLanMedium : public api::WifiLanMedium {
     return ConnectToService(remote_service_info.GetIPAddress(),
                             remote_service_info.GetPort(), cancellation_flag);
   };
-    std::unique_ptr<api::WifiLanSocket> ConnectToService(
-        const ServiceAddress &sa,
-        CancellationFlag *cancellation_flag) override {
-        return ConnectToService(std::string(sa.address.begin(), sa.address.end()),
-                                sa.port, cancellation_flag);
-    };
+  std::unique_ptr<api::WifiLanSocket> ConnectToService(
+      const ServiceAddress& service_address,
+      CancellationFlag* cancellation_flag) override;
     std::unique_ptr<api::WifiLanSocket> ConnectToService(
       const std::string &ip_address, int port,
       CancellationFlag *cancellation_flag);

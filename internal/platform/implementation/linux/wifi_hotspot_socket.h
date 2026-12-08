@@ -15,37 +15,28 @@
 #ifndef PLATFORM_IMPL_LINUX_WIFI_HOTSPOT_SOCKET_H_
 #define PLATFORM_IMPL_LINUX_WIFI_HOTSPOT_SOCKET_H_
 
-#include "internal/platform/implementation/linux/stream.h"
-#include "internal/platform/implementation/wifi_hotspot.h"
+#include <utility>
 
-#include <unistd.h>
+#include "internal/platform/implementation/linux/tcp_server_socket.h"
+#include "internal/platform/implementation/wifi_hotspot.h"
 
 namespace nearby {
 namespace linux {
 class WifiHotspotSocket : public api::WifiHotspotSocket {
  public:
-  explicit WifiHotspotSocket(int connection_fd)
-      : fd_(connection_fd),
-        output_stream_(fd_),
-        input_stream_(fd_) {}
+  explicit WifiHotspotSocket(int connection_fd) : socket_(connection_fd) {}
+  explicit WifiHotspotSocket(TCPSocket socket) : socket_(std::move(socket)) {}
 
-  nearby::InputStream &GetInputStream() override { return input_stream_; };
-  nearby::OutputStream &GetOutputStream() override { return output_stream_; };
-  Exception Close() override {
-    input_stream_.Close();
-    output_stream_.Close();
-    if (fd_ >= 0) {
-      close(fd_);
-      fd_ = -1;
-    }
-
-    return Exception{Exception::kSuccess};
-  };
+  nearby::InputStream& GetInputStream() override {
+    return socket_.GetInputStream();
+  }
+  nearby::OutputStream& GetOutputStream() override {
+    return socket_.GetOutputStream();
+  }
+  Exception Close() override { return socket_.Close(); }
 
  private:
-  int fd_;
-  OutputStream output_stream_;
-  InputStream input_stream_;
+  TCPSocket socket_;
 };
 }  // namespace linux
 }  // namespace nearby

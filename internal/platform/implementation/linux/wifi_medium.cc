@@ -250,27 +250,20 @@ NetworkManagerWifiMedium::WifiConnectionStatus NetworkManagerWifiMedium::Connect
   auto active_connection =
       networkmanager::ActiveConnection(system_bus_, active_conn_path);
   auto [reason, timeout] = active_connection.WaitForConnection();
-  if (timeout) {
-    LOG(ERROR)
-        << __func__ << ": " << getProxy().getObjectPath()
-        << ": timed out while waiting for connection " << active_conn_path
-        << " to be activated, last NMActiveConnectionStateReason: "
-        << reason->ToString();
-    return NetworkManagerWifiMedium::WifiConnectionStatus::kUnknown;
-  }
-
-  if (reason.has_value()) {
-    LOG(ERROR) << __func__ << ": " << getProxy().getObjectPath() << ": connection "
-                       << active_conn_path
-                       << " failed to activate, NMActiveConnectionStateReason:"
-                       << reason->ToString();
-    if (reason->value ==
-            networkmanager::ActiveConnection::ActiveConnectionStateReason::
-                kStateReasonNoSecrets ||
-        reason->value ==
-            networkmanager::ActiveConnection::ActiveConnectionStateReason::
-                kStateReasonLoginFailed)
-      return NetworkManagerWifiMedium::WifiConnectionStatus::kAuthFailure;
+  if (timeout || reason.has_value()) {
+    LOG(WARNING) << "Wi-Fi client activation failed for " << active_conn_path
+                 << ", timed_out=" << timeout;
+    try {
+      network_manager_->DeactivateConnection(active_conn_path);
+    } catch (const sdbus::Error& e) {
+      DBUS_LOG_METHOD_CALL_ERROR(network_manager_, "DeactivateConnection", e);
+    }
+    using Reason = networkmanager::ActiveConnection::ActiveConnectionStateReason;
+    if (!timeout && (reason->value == Reason::kStateReasonNoSecrets ||
+                     reason->value == Reason::kStateReasonLoginFailed)) {
+      return WifiConnectionStatus::kAuthFailure;
+    }
+    return WifiConnectionStatus::kConnectionFailure;
   }
 
   LOG(INFO) << __func__ << ": Activated connection " << connection_path;

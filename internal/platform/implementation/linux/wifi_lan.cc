@@ -249,9 +249,16 @@ bool WifiLanMedium::StopDiscovery(const std::string& service_type) {
 }
 
 std::unique_ptr<api::WifiLanSocket> WifiLanMedium::ConnectToService(
+    const ServiceAddress& service_address, CancellationFlag* cancellation_flag) {
+  auto socket = TCPSocket::Connect(service_address, cancellation_flag);
+  if (!socket) return nullptr;
+  return std::make_unique<WifiLanSocket>(std::move(*socket));
+}
+
+std::unique_ptr<api::WifiLanSocket> WifiLanMedium::ConnectToService(
     const std::string& ip_address, int port,
     CancellationFlag* cancellation_flag) {
-  auto socket = TCPSocket::Connect(ip_address, port);
+  auto socket = TCPSocket::Connect(ip_address, port, cancellation_flag);
   if (!socket.has_value()) return nullptr;
   return std::make_unique<WifiLanSocket>(std::move(*socket));
 }

@@ -15,13 +15,8 @@
 #include "internal/platform/implementation/linux/wifi_direct.h"
 
 #include <arpa/inet.h>
-#include <fcntl.h>
-#include <poll.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 #include <algorithm>
-#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -72,87 +67,6 @@ class NetworkManagerWifiP2PPeer
   }
   ~NetworkManagerWifiP2PPeer() { unregisterProxy(); }
 };
-
-bool WaitForTcpConnect(int fd, absl::Duration timeout,
-                       CancellationFlag* cancellation_flag) {
-  const absl::Time deadline = absl::Now() + timeout;
-  while (absl::Now() < deadline) {
-    if (cancellation_flag != nullptr && cancellation_flag->Cancelled()) {
-      return false;
-    }
-
-    const int remaining_ms = static_cast<int>(std::max<std::int64_t>(
-        1, absl::ToInt64Milliseconds(deadline - absl::Now())));
-    pollfd descriptor{.fd = fd, .events = POLLOUT, .revents = 0};
-    int result;
-    do {
-      result =
-          poll(&descriptor, 1, std::min(kCancellationPollMillis, remaining_ms));
-    } while (result < 0 && errno == EINTR);
-
-    if (result < 0) {
-      return false;
-    }
-    if (result == 0) {
-      continue;
-    }
-
-    int socket_error = 0;
-    socklen_t socket_error_length = sizeof(socket_error);
-    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &socket_error,
-                   &socket_error_length) != 0) {
-      return false;
-    }
-    if (socket_error == 0) {
-      return true;
-    }
-    errno = socket_error;
-    return false;
-  }
-  return false;
-}
-
-std::optional<TCPSocket> ConnectTcp(const std::string& ip_address, int port,
-                                    absl::Duration timeout,
-                                    CancellationFlag* cancellation_flag) {
-  sockaddr_in address{};
-  address.sin_family = AF_INET;
-  address.sin_port = htons(port);
-  if (inet_pton(AF_INET, ip_address.c_str(), &address.sin_addr) != 1) {
-    LOG(ERROR) << __func__ << ": Invalid IPv4 address " << ip_address;
-    return std::nullopt;
-  }
-
-  int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-  if (fd < 0) {
-    LOG(ERROR) << __func__ << ": socket failed: " << std::strerror(errno);
-    return std::nullopt;
-  }
-
-  const int flags = fcntl(fd, F_GETFL, 0);
-  if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
-    LOG(ERROR) << __func__ << ": fcntl failed: " << std::strerror(errno);
-    close(fd);
-    return std::nullopt;
-  }
-
-  int result =
-      connect(fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address));
-  if (result != 0 && errno != EINPROGRESS) {
-    close(fd);
-    return std::nullopt;
-  }
-  if (result != 0 && !WaitForTcpConnect(fd, timeout, cancellation_flag)) {
-    close(fd);
-    return std::nullopt;
-  }
-  if (cancellation_flag != nullptr && cancellation_flag->Cancelled()) {
-    close(fd);
-    return std::nullopt;
-  }
-
-  return TCPSocket(fd);
-}
 
 void SleepWithCancellation(absl::Duration duration,
                            CancellationFlag* cancellation_flag) {
@@ -478,7 +392,7 @@ NetworkManagerWifiDirectMedium::ConnectToService(
       return nullptr;
     }
     auto socket =
-        ConnectTcp(remote_ip, port, connect_timeout, cancellation_flag);
+        TCPSocket::Connect(remote_ip, port, cancellation_flag, connect_timeout);
     if (socket.has_value()) {
       return std::make_unique<WifiDirectSocket>(std::move(*socket));
     }

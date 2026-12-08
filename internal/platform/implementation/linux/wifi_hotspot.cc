@@ -19,6 +19,7 @@
 #include <cstring>
 #include <memory>
 #include <random>
+#include <utility>
 
 #include "internal/platform/implementation/linux/dbus.h"
 #include "internal/platform/implementation/linux/linux_flags.h"
@@ -31,6 +32,7 @@
 #include "internal/platform/implementation/linux/wifi_medium.h"
 #include "internal/platform/implementation/wifi.h"
 #include "internal/platform/logging.h"
+#include "internal/platform/system_clock.h"
 
 namespace nearby {
 namespace linux {
@@ -57,29 +59,9 @@ NetworkManagerWifiHotspotMedium::ConnectToService(
     return nullptr;
   }
 
-  int sock = socket(AF_INET, SOCK_STREAM, 0);
-  if (sock < 0) {
-    LOG(ERROR) << __func__
-                       << ": Error opening socket: " << std::strerror(errno);
-    return nullptr;
-  }
-
-  LOG(INFO) << __func__ << ": Connecting to " << ip_address << ":"
-                       << port;
-  struct sockaddr_in addr {};
-  addr.sin_addr.s_addr = inet_addr(std::string(ip_address).c_str());
-  addr.sin_family = AF_INET;
-  addr.sin_port = htons(port);
-
-  auto ret =
-      connect(sock, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr));
-  if (ret < 0) {
-    LOG(ERROR) << __func__ << ": Error connecting to socket: "
-                       << std::strerror(errno);
-    return nullptr;
-  }
-
-  return std::make_unique<WifiHotspotSocket>(sock);
+  auto socket = TCPSocket::Connect(ip_address, port, cancellation_flag);
+  if (!socket) return nullptr;
+  return std::make_unique<WifiHotspotSocket>(std::move(*socket));
 }
 
 std::unique_ptr<api::WifiHotspotServerSocket>
@@ -255,15 +237,16 @@ bool NetworkManagerWifiHotspotMedium::StartWifiHotspot(
     return false;
   }
 
-  auto [reason, timeout] = active_conn->WaitForConnection(absl::Seconds(60));
-  if (timeout) {
-    LOG(ERROR)
-        << __func__ << ": "
-        << ": timed out while waiting for connection "
-        << active_conn->getProxy().getObjectPath()
-        << " to be activated, last NMActiveConnectionStateReason: "
-        << reason->ToString();
-    DisconnectWifiHotspot();
+  auto [reason, timeout] = active_conn->WaitForConnection();
+  if (timeout || reason.has_value()) {
+    const auto& active_path = active_conn->getProxy().getObjectPath();
+    LOG(WARNING) << "Hotspot activation failed for " << active_path
+                 << ", timed_out=" << timeout;
+    try {
+      network_manager_->DeactivateConnection(active_path);
+    } catch (const sdbus::Error& e) {
+      DBUS_LOG_METHOD_CALL_ERROR(network_manager_, "DeactivateConnection", e);
+    }
     return false;
   }
 
@@ -339,12 +322,15 @@ bool NetworkManagerWifiHotspotMedium::StopWifiHotspot() {
 bool NetworkManagerWifiHotspotMedium::ConnectWifiHotspot(
     const HotspotCredentials& hotspot_credentials) {
 
-  auto ssid = hotspot_credentials.GetSSID();
-  auto password = hotspot_credentials.GetPassword();
-
-  return wireless_device_->ConnectToNetwork(ssid, password,
-                                            NetworkManagerWifiMedium::WifiAuthType::kWpaPsk) ==
-         NetworkManagerWifiMedium::WifiConnectionStatus::kConnected;
+  const absl::Time join_started = SystemClock::ElapsedRealtime();
+  const auto status = wireless_device_->ConnectToNetwork(
+      hotspot_credentials.GetSSID(), hotspot_credentials.GetPassword(),
+      NetworkManagerWifiMedium::WifiAuthType::kWpaPsk);
+  const bool connected =
+      status == NetworkManagerWifiMedium::WifiConnectionStatus::kConnected;
+  LOG(INFO) << "Hotspot client association: connected=" << connected
+            << ", elapsed=" << SystemClock::ElapsedRealtime() - join_started;
+  return connected;
 }
 
 bool NetworkManagerWifiHotspotMedium::DisconnectWifiHotspot() {
