@@ -12,9 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include <curl/curl.h>
 #include <sdbus-c++/Error.h>
@@ -35,7 +39,6 @@
 #include "internal/platform/implementation/linux/mutex.h"
 #include "internal/platform/implementation/linux/preferences_manager.h"
 #include "internal/platform/implementation/linux/timer.h"
-#include "internal/platform/implementation/linux/wifi_direct.h"
 // #include "internal/platform/implementation/linux/wifi_hotspot.h"
 #include "internal/platform/implementation/linux/wifi_lan.h"
 // #include "internal/platform/implementation/linux/wifi_medium.h"
@@ -43,13 +46,14 @@
 
 #include "ble_v2_medium.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 
 #include "internal/platform/implementation/shared/file.h"
+#include "internal/platform/implementation/wifi_direct.h"
 #include "internal/platform/implementation/wifi_hotspot.h"
 #include "internal/platform/implementation/wifi_lan.h"
 #include "internal/platform/payload_id.h"
 #include "scheduled_executor.h"
-#include "wifi_direct.h"
 #include "wifi_hotspot.h"
 
 namespace nearby {
@@ -286,47 +290,44 @@ ImplementationPlatform::CreateWifiHotspotMedium() {
       nm, std::move(wifiMedium));
 }
 
-std::unique_ptr<api::WifiDirectMedium>
-ImplementationPlatform::CreateWifiDirectMedium() {
-  auto nm = std::make_shared<linux::networkmanager::NetworkManager>(
-      linux::getSystemBusConnection());
-  auto manager = linux::networkmanager::ObjectManager(nm->GetConnection());
+namespace {
 
-  std::map<sdbus::ObjectPath,
-           std::map<sdbus::InterfaceName,
-                    std::map<sdbus::PropertyName, sdbus::Variant>>>
-      objects;
-  try {
-    objects = manager.GetManagedObjects();
-  } catch (const sdbus::Error& error) {
-    DBUS_LOG_METHOD_CALL_ERROR(nm, "GetManagedObjects", error);
+class UnsupportedWifiDirectMedium final : public WifiDirectMedium {
+ public:
+  bool IsInterfaceValid() const override { return false; }
+
+  std::unique_ptr<WifiDirectSocket> ConnectToService(
+      absl::string_view, int, CancellationFlag*) override {
     return nullptr;
   }
 
-  const sdbus::InterfaceName wifi_p2p_interface(
-      org::freedesktop::NetworkManager::Device::WifiP2P_proxy::INTERFACE_NAME);
-  const sdbus::InterfaceName device_interface(
-      "org.freedesktop.NetworkManager.Device");
-  const sdbus::PropertyName managed_property("Managed");
-  for (const auto& [object_path, interfaces] : objects) {
-    if (!interfaces.contains(wifi_p2p_interface)) {
-      continue;
-    }
-    auto device = interfaces.find(device_interface);
-    if (device != interfaces.end()) {
-      auto managed = device->second.find(managed_property);
-      if (managed != device->second.end() && !managed->second.get<bool>()) {
-        continue;
-      }
-    }
-    LOG(INFO) << __func__ << ": Found Wi-Fi P2P device at " << object_path;
-    return std::make_unique<linux::NetworkManagerWifiDirectMedium>(
-        nm, object_path);
+  std::unique_ptr<WifiDirectServerSocket> ListenForService(int) override {
+    return nullptr;
   }
 
-  LOG(WARNING) << __func__
-               << ": NetworkManager exposes no managed Wi-Fi P2P device";
-  return nullptr;
+  bool StartWifiDirect(WifiDirectCredentials*) override { return false; }
+  bool StopWifiDirect() override { return false; }
+  bool ConnectWifiDirect(const WifiDirectCredentials&) override {
+    return false;
+  }
+  bool DisconnectWifiDirect() override { return false; }
+
+  std::optional<std::pair<std::int32_t, std::int32_t>> GetDynamicPortRange()
+      override {
+    return std::nullopt;
+  }
+
+  std::vector<WifiDirectAuthType> GetSupportedWifiDirectAuthTypes()
+      const override {
+    return {};
+  }
+};
+
+}  // namespace
+
+std::unique_ptr<api::WifiDirectMedium>
+ImplementationPlatform::CreateWifiDirectMedium() {
+  return std::make_unique<UnsupportedWifiDirectMedium>();
 }
 
 std::unique_ptr<api::Timer> ImplementationPlatform::CreateTimer() {

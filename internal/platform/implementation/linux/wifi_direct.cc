@@ -26,6 +26,7 @@
 #include <cstring>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -53,6 +54,9 @@ namespace {
 constexpr absl::Duration kPeerDiscoveryTimeout = absl::Seconds(30);
 constexpr absl::Duration kActivationTimeout = absl::Seconds(30);
 constexpr absl::Duration kPeerUpdatePollInterval = absl::Milliseconds(500);
+constexpr absl::Duration kScanDuration = absl::Seconds(600);
+constexpr absl::Duration kScanRenewalInterval = absl::Seconds(540);
+constexpr absl::Duration kScanRetryInterval = absl::Seconds(5);
 constexpr int kCancellationPollMillis = 100;
 class NetworkManagerWifiP2PPeer
     : public sdbus::ProxyInterfaces<
@@ -165,28 +169,49 @@ void SleepWithCancellation(absl::Duration duration,
 }  // namespace
 
 NetworkManagerWifiDirectMedium::~NetworkManagerWifiDirectMedium() {
+  {
+    absl::MutexLock lock(state_mutex_);
+    stopping_ = true;
+    scan_changed_.SignalAll();
+    peer_changed_.SignalAll();
+  }
+  discovery_thread_.join();
+  StopDiscovery();
   DisconnectWifiDirect();
   unregisterProxy();
 }
 
-void NetworkManagerWifiDirectMedium::onPeerAdded(const sdbus::ObjectPath&) {
+void NetworkManagerWifiDirectMedium::onPeerAdded(const sdbus::ObjectPath& peer) {
   absl::MutexLock lock(state_mutex_);
+  peer_paths_.insert(peer);
   peer_changed_.SignalAll();
 }
 
-void NetworkManagerWifiDirectMedium::onPeerRemoved(const sdbus::ObjectPath&) {
+void NetworkManagerWifiDirectMedium::onPeerRemoved(const sdbus::ObjectPath& peer) {
   absl::MutexLock lock(state_mutex_);
+  peer_paths_.erase(peer);
   peer_changed_.SignalAll();
 }
 
-std::optional<NetworkManagerWifiDirectMedium::Peer>
-NetworkManagerWifiDirectMedium::FindPeerByName(absl::string_view device_name) {
+void NetworkManagerWifiDirectMedium::RefreshPeers() {
   std::vector<sdbus::ObjectPath> paths;
   try {
     paths = Peers();
   } catch (const sdbus::Error& error) {
     DBUS_LOG_PROPERTY_GET_ERROR(this, "Peers", error);
-    return std::nullopt;
+    return;
+  }
+  absl::MutexLock lock(state_mutex_);
+  peer_paths_ = std::set<sdbus::ObjectPath>(paths.begin(), paths.end());
+  peer_changed_.SignalAll();
+}
+
+std::optional<NetworkManagerWifiDirectMedium::Peer>
+NetworkManagerWifiDirectMedium::FindPeerByName(absl::string_view device_name) {
+  std::set<sdbus::ObjectPath> paths;
+  {
+    absl::MutexLock lock(state_mutex_);
+    paths = peer_paths_;
   }
 
   std::vector<Peer> peers;
@@ -208,6 +233,7 @@ NetworkManagerWifiDirectMedium::FindPeerByName(absl::string_view device_name) {
 }
 
 void NetworkManagerWifiDirectMedium::StopDiscovery() {
+  absl::MutexLock scan_lock(scan_call_mutex_);
   bool should_stop = false;
   {
     absl::MutexLock lock(state_mutex_);
@@ -222,6 +248,53 @@ void NetworkManagerWifiDirectMedium::StopDiscovery() {
     StopFind();
   } catch (const sdbus::Error& error) {
     DBUS_LOG_METHOD_CALL_ERROR(this, "StopFind", error);
+  }
+}
+
+void NetworkManagerWifiDirectMedium::ResumeDiscovery() {
+  absl::MutexLock lock(state_mutex_);
+  if (!stopping_) {
+    scan_paused_ = false;
+    scan_changed_.SignalAll();
+  }
+}
+
+void NetworkManagerWifiDirectMedium::RunDiscovery() {
+  while (true) {
+    {
+      absl::MutexLock lock(state_mutex_);
+      while (scan_paused_ && !stopping_) scan_changed_.Wait(&state_mutex_);
+      if (stopping_) return;
+    }
+
+    StopDiscovery();
+    bool started = false;
+    {
+      absl::MutexLock scan_lock(scan_call_mutex_);
+      {
+        absl::MutexLock lock(state_mutex_);
+        if (stopping_) return;
+        if (scan_paused_) continue;
+      }
+      try {
+        StartFind({{"timeout", sdbus::Variant(static_cast<std::int32_t>(
+                                    absl::ToInt64Seconds(kScanDuration)))}});
+        started = true;
+      } catch (const sdbus::Error& error) {
+        DBUS_LOG_METHOD_CALL_ERROR(this, "StartFind", error);
+      }
+      if (started) {
+        absl::MutexLock lock(state_mutex_);
+        discovering_ = true;
+      }
+    }
+    if (started) RefreshPeers();
+
+    absl::MutexLock lock(state_mutex_);
+    if (!stopping_ && !scan_paused_) {
+      scan_changed_.WaitWithTimeout(
+          &state_mutex_, started ? kScanRenewalInterval : kScanRetryInterval);
+    }
   }
 }
 
@@ -298,20 +371,6 @@ bool NetworkManagerWifiDirectMedium::ConnectWifiDirect(
   }
 
   DisconnectWifiDirect();
-  {
-    absl::MutexLock lock(state_mutex_);
-    discovering_ = true;
-  }
-  try {
-    StartFind({{"timeout", sdbus::Variant(std::int32_t(30))}});
-  } catch (const sdbus::Error& error) {
-    {
-      absl::MutexLock lock(state_mutex_);
-      discovering_ = false;
-    }
-    DBUS_LOG_METHOD_CALL_ERROR(this, "StartFind", error);
-    return false;
-  }
 
   const absl::Time deadline = absl::Now() + kPeerDiscoveryTimeout;
   std::optional<Peer> peer;
@@ -322,26 +381,40 @@ bool NetworkManagerWifiDirectMedium::ConnectWifiDirect(
     }
 
     absl::MutexLock lock(state_mutex_);
-    if (!discovering_) {
+    if (stopping_) {
       break;
     }
     peer_changed_.WaitWithTimeout(
         &state_mutex_,
         std::min(kPeerUpdatePollInterval, deadline - absl::Now()));
   }
-  StopDiscovery();
-
   if (!peer.has_value()) {
     LOG(WARNING) << __func__ << ": Timed out finding Wi-Fi Direct peer "
                  << wifi_direct_credentials.GetDeviceName();
     return false;
   }
-  return ActivatePeer(*peer);
+  {
+    absl::MutexLock lock(state_mutex_);
+    scan_paused_ = true;
+    scan_changed_.SignalAll();
+  }
+  StopDiscovery();
+  // The object may have disappeared between selection and activation.
+  RefreshPeers();
+  {
+    absl::MutexLock lock(state_mutex_);
+    if (!peer_paths_.contains(peer->path)) {
+      scan_paused_ = false;
+      scan_changed_.SignalAll();
+      return false;
+    }
+  }
+  if (ActivatePeer(*peer)) return true;
+  ResumeDiscovery();
+  return false;
 }
 
 bool NetworkManagerWifiDirectMedium::DisconnectWifiDirect() {
-  StopDiscovery();
-
   std::string active_path;
   {
     absl::MutexLock lock(state_mutex_);
@@ -352,13 +425,16 @@ bool NetworkManagerWifiDirectMedium::DisconnectWifiDirect() {
   }
 
   if (active_path.empty()) {
+    ResumeDiscovery();
     return true;
   }
   try {
     network_manager_->DeactivateConnection(sdbus::ObjectPath(active_path));
+    ResumeDiscovery();
     return true;
   } catch (const sdbus::Error& error) {
     DBUS_LOG_METHOD_CALL_ERROR(network_manager_, "DeactivateConnection", error);
+    ResumeDiscovery();
     return false;
   }
 }
