@@ -65,6 +65,7 @@ jobs:
             libgpg-error-dev \
             libbluetooth-dev \
             libxkbcommon-dev \
+            libxcb-cursor0 \
             patchelf \
             qt6-base-dev \
             qt6-declarative-dev \
@@ -93,12 +94,22 @@ jobs:
       #       --cxxopt='-fvisibility-inlines-hidden' \
       #       //presence
 
-      - name: Build Nearby Sharing Linux 
+      - name: Build Nearby Sharing Linux and AppImage inputs
         run: |
           bazel build \
             --@com_google_protobuf//bazel/toolchains:prefer_prebuilt_protoc=true \
             --copt='-DGITHUB_BUILD' \
-            //sharing/linux:nearby_sharing_cli
+            //sharing/linux:nearby_sharing_cli \
+            //sharing/linux/app:appimage
+
+      - name: Test tray application lifecycle
+        run: |
+          bazel test \
+            --@com_google_protobuf//bazel/toolchains:prefer_prebuilt_protoc=true \
+            --copt='-DGITHUB_BUILD' \
+            --test_output=errors \
+            //sharing/linux/app:application_controller_test \
+            //sharing/linux/app:backend_test
 
   #build-rust-linux:
   #  name: Build Rust on Linux

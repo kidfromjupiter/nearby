@@ -35,7 +35,7 @@ jobs:
       - name: Checkout release tag
         uses: actions/checkout@v6
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          ref: refs/tags/${{ env.RELEASE_TAG }}
           submodules: recursive
 
       - name: Set up Bazelisk
@@ -85,6 +85,7 @@ jobs:
           bazel test \
             --@com_google_protobuf//bazel/toolchains:prefer_prebuilt_protoc=true \
             --copt='-DGITHUB_BUILD' \
+            --test_output=errors \
             //sharing/linux/app:application_controller_test \
             //sharing/linux/app:backend_test
 
@@ -118,6 +119,7 @@ jobs:
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
             sharing/linux/dist-minimal/QuickShare-x86_64.AppImage
             sharing/linux/dist-minimal/QuickShare-x86_64.AppImage.sha256

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -13,6 +14,7 @@
 #include <QSet>
 #include <QString>
 #include <QTimer>
+#include <QVariantMap>
 
 #include "QtQmlIntegration/qqmlintegration.h"
 #include "qtmetamacros.h"
@@ -184,8 +186,14 @@ class Backend : public QObject,
   void OnModeStarted(Mode mode, NearbySharingService::StatusCodes status);
   void StartFastInitiationMonitoring();
   void MaybeStartFastInitiationScanning();
-  void StopFastInitiationScanningForDiscovery();
-  void OnFastInitiationScanningStoppedForDiscovery();
+  void ConfigureScanRecovery();
+  void ScheduleScanRecovery();
+  void StopFastInitiationScanning();
+  void OnFastInitiationScanningStopped();
+  Q_SLOT void OnPrepareForSleep(bool sleeping);
+  Q_SLOT void OnAdapterPropertiesChanged(const QString& interface,
+                                         const QVariantMap& changed,
+                                         const QStringList& invalidated);
   void OnFastInitiationDevicesDiscovered();
   void OnFastInitiationDevicesNotDiscovered();
   void OnFastInitiationScanningError(
@@ -217,6 +225,12 @@ class Backend : public QObject,
   bool mode_operation_in_flight_ = false;
   bool monitoring_requested_ = true;
   bool fast_init_scan_stop_in_flight_ = false;
+  bool discovery_pending_ = false;
+  bool sleeping_ = false;
+  bool adapter_off_ = false;
+  uint64_t scan_generation_ = 0;
+  QTimer scan_recovery_timer_;
+  std::optional<std::size_t> recovery_attempt_;
   bool sender_present_ = false;
   bool receive_trigger_armed_ = true;
   bool receive_window_pending_ = false;

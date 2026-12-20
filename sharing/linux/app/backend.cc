@@ -1,6 +1,7 @@
 #include "sharing/linux/app/backend.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <filesystem>
@@ -8,6 +9,7 @@
 #include <mutex>
 #include <utility>
 
+#include <QDBusConnection>
 #include <QDebug>
 #include <QMetaObject>
 #include <QPointer>
@@ -372,6 +374,7 @@ Backend::Backend(QObject* parent)
           &Backend::OnReceiveTimeout);
 
   ConfigureFlags();
+  ConfigureScanRecovery();
   service_ = nearby::sharing::NearbySharingServiceFactory::GetInstance()
                  ->CreateSharingService(*platform_, &analytics_recorder_,
                                         /*event_logger=*/nullptr,
@@ -418,6 +421,7 @@ Backend::Backend(NearbySharingService& service,
       send_transfer_callback_(*this, false),
       receive_transfer_callback_(*this, true),
       initialized_(true) {
+  ConfigureScanRecovery();
   receive_timeout_timer_.setSingleShot(true);
   receive_timeout_timer_.setInterval(receive_timeout_milliseconds);
   connect(&receive_timeout_timer_, &QTimer::timeout, this,
@@ -449,7 +453,10 @@ void Backend::startDiscovery() {
   receive_window_pending_ = false;
   receive_offer_received_ = false;
   fallback_receive_window_ = false;
-  StopFastInitiationScanningForDiscovery();
+  discovery_pending_ = true;
+  scan_recovery_timer_.stop();
+  recovery_attempt_.reset();
+  StopFastInitiationScanning();
 }
 
 bool Backend::sendFile(qint64 share_target_id, const QString& path) {
@@ -518,6 +525,8 @@ void Backend::shutdown() {
     return;
   }
   shutting_down_ = true;
+  scan_recovery_timer_.stop();
+  ++scan_generation_;
   monitoring_requested_ = false;
   receive_timeout_timer_.stop();
   const QList<QTimer*> offer_timers = incoming_offer_timers_.values();
@@ -768,6 +777,7 @@ void Backend::OnModeStarted(Mode mode,
 }
 
 void Backend::StartFastInitiationMonitoring() {
+  discovery_pending_ = false;
   monitoring_requested_ = true;
   fallback_receive_used_ = false;
   fallback_receive_window_ = false;
@@ -778,8 +788,82 @@ void Backend::StartFastInitiationMonitoring() {
   MaybeStartFastInitiationScanning();
 }
 
+void Backend::ConfigureScanRecovery() {
+  scan_recovery_timer_.setSingleShot(true);
+  connect(&scan_recovery_timer_, &QTimer::timeout, this,
+          &Backend::MaybeStartFastInitiationScanning);
+  if (!platform_) return;
+
+  auto bus = QDBusConnection::systemBus();
+  if (!bus.connect("org.freedesktop.login1", "/org/freedesktop/login1",
+                   "org.freedesktop.login1.Manager", "PrepareForSleep",
+                   this, SLOT(OnPrepareForSleep(bool)))) {
+    qWarning() << "Cannot watch sleep events for Fast Init";
+  }
+  const QString path = ToQString(platform_->GetFastInitAdapterPath());
+  if (!path.isEmpty()) {
+    if (!bus.connect("org.bluez", path, "org.freedesktop.DBus.Properties",
+                     "PropertiesChanged", this,
+                     SLOT(OnAdapterPropertiesChanged(QString, QVariantMap,
+                                                     QStringList)))) {
+      qWarning() << "Cannot watch Bluetooth power for Fast Init";
+    }
+    adapter_off_ = !platform_->GetBluetoothAdapter().IsPowered();
+  }
+}
+
+void Backend::OnPrepareForSleep(bool sleeping) {
+  if (shutting_down_) return;
+  qInfo() << "Fast Init system sleeping:" << sleeping;
+  sleeping_ = sleeping;
+  // Power signals can be missed during suspend. StartScanning checks the
+  // adapter's current Powered property before registering a new monitor.
+  if (!sleeping) adapter_off_ = false;
+  scan_recovery_timer_.stop();
+  if (!monitoring_requested_) return;
+  recovery_attempt_ = 0;
+  if (!sleeping) ScheduleScanRecovery();
+  // A resume may arrive without a suspend, leaving IsScanning() stale.
+  StopFastInitiationScanning();
+}
+
+void Backend::OnAdapterPropertiesChanged(const QString& interface,
+                                         const QVariantMap& changed,
+                                         const QStringList&) {
+  if (shutting_down_ || interface != "org.bluez.Adapter1" ||
+      !changed.contains("Powered")) {
+    return;
+  }
+  const bool powered = changed.value("Powered").toBool();
+  qInfo() << "Fast Init Bluetooth powered:" << powered;
+  adapter_off_ = !powered;
+  if (!monitoring_requested_) return;
+  if (!powered) {
+    scan_recovery_timer_.stop();
+    recovery_attempt_ = 0;
+    StopFastInitiationScanning();
+  } else if (!sleeping_ && (!scan_recovery_timer_.isActive() ||
+                            scan_recovery_timer_.remainingTime() > 500) &&
+             !fast_init_manager_->IsScanning()) {
+    recovery_attempt_ = 0;
+    ScheduleScanRecovery();
+  }
+}
+
+void Backend::ScheduleScanRecovery() {
+  static constexpr std::array kDelaysMs = {500, 1000, 2000, 4000, 8000};
+  if (*recovery_attempt_ >= kDelaysMs.size()) {
+    qWarning() << "Fast Init waiting for next Bluetooth or resume event";
+    return;
+  }
+  const int delay = kDelaysMs[(*recovery_attempt_)++];
+  qInfo() << "Retrying Fast Init in" << delay << "ms";
+  scan_recovery_timer_.start(delay);
+}
+
 void Backend::MaybeStartFastInitiationScanning() {
   if (!initialized_ || service_ == nullptr || shutting_down_ ||
+      sleeping_ || adapter_off_ || scan_recovery_timer_.isActive() ||
       !monitoring_requested_ || fast_init_scan_stop_in_flight_ ||
       mode_operation_in_flight_ || active_mode_ != Mode::kNone ||
       desired_mode_ != Mode::kNone) {
@@ -798,44 +882,52 @@ void Backend::MaybeStartFastInitiationScanning() {
 
   sender_present_ = false;
   receive_trigger_armed_ = true;
+  const uint64_t generation = ++scan_generation_;
   QPointer<Backend> backend(this);
   fast_init_manager.StartScanning(
-      [backend]() {
+      [backend, generation]() {
         if (backend) {
-          PostStatus(backend, [backend]() {
-            if (backend) {
+          PostStatus(backend, [backend, generation]() {
+            if (backend && generation == backend->scan_generation_) {
               backend->OnFastInitiationDevicesDiscovered();
             }
           });
         }
       },
-      [backend]() {
+      [backend, generation]() {
         if (backend) {
-          PostStatus(backend, [backend]() {
-            if (backend) {
+          PostStatus(backend, [backend, generation]() {
+            if (backend && generation == backend->scan_generation_) {
               backend->OnFastInitiationDevicesNotDiscovered();
             }
           });
         }
       },
-      [backend](nearby::api::FastInitiationManager::Error error) {
+      [backend, generation](nearby::api::FastInitiationManager::Error error) {
         if (backend) {
-          PostStatus(backend, [backend, error]() {
-            if (backend) {
+          PostStatus(backend, [backend, generation, error]() {
+            if (backend && generation == backend->scan_generation_) {
               backend->OnFastInitiationScanningError(error);
             }
           });
         }
       });
+  // Linux completes monitor registration before StartScanning returns.
+  if (recovery_attempt_ && fast_init_manager.IsScanning()) {
+    recovery_attempt_.reset();
+    qInfo() << "Fast Init scanning recovered";
+  }
 }
 
-void Backend::StopFastInitiationScanningForDiscovery() {
+void Backend::StopFastInitiationScanning() {
+  // A fallback window can finish normally, but its timeout must not disable
+  // monitoring after a power event has requested a fresh scan.
+  fallback_receive_window_ = false;
+  ++scan_generation_;
+  if (fast_init_scan_stop_in_flight_) return;
   auto& fast_init_manager = *fast_init_manager_;
   if (!fast_init_manager.IsScanning()) {
-    SetDesiredMode(Mode::kDiscovery);
-    return;
-  }
-  if (fast_init_scan_stop_in_flight_) {
+    OnFastInitiationScanningStopped();
     return;
   }
 
@@ -845,18 +937,19 @@ void Backend::StopFastInitiationScanningForDiscovery() {
     if (backend) {
       PostStatus(backend, [backend]() {
         if (backend) {
-          backend->OnFastInitiationScanningStoppedForDiscovery();
+          backend->OnFastInitiationScanningStopped();
         }
       });
     }
   });
 }
 
-void Backend::OnFastInitiationScanningStoppedForDiscovery() {
+void Backend::OnFastInitiationScanningStopped() {
   fast_init_scan_stop_in_flight_ = false;
   sender_present_ = false;
   receive_trigger_armed_ = true;
-  if (!shutting_down_ && !monitoring_requested_) {
+  if (!shutting_down_ && discovery_pending_) {
+    discovery_pending_ = false;
     SetDesiredMode(Mode::kDiscovery);
   } else {
     MaybeStartFastInitiationScanning();
@@ -892,6 +985,10 @@ void Backend::OnFastInitiationScanningError(
   }
   qWarning() << "Fast Initiation scanning failed with error"
              << static_cast<int>(error);
+  if (recovery_attempt_) {
+    ScheduleScanRecovery();
+    return;
+  }
   if (fallback_receive_used_) {
     monitoring_requested_ = false;
     return;

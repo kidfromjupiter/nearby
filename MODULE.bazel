@@ -100,8 +100,10 @@ http_file(
 
 http_archive(
     name = "com_google_ukey2",
-    strip_prefix = "ukey2-master",
-    urls = ["https://github.com/google/ukey2/archive/master.zip"],
+    # This revision uses the @com_google_protobuf name declared above.
+    sha256 = "bb69b7322aeeb9d36819274f2e73652e7890ab0bec9f92cfe72704b0dabb6006",
+    strip_prefix = "ukey2-10fc737aa901e873a3367e7e26b88eb01cd55d69",
+    urls = ["https://github.com/google/ukey2/archive/10fc737aa901e873a3367e7e26b88eb01cd55d69.zip"],
 )
 
 http_archive(

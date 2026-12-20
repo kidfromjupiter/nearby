@@ -41,6 +41,10 @@ class LinuxSharingPlatform final : public api::SharingPlatform {
       std::function<void(bool)> internet_connected_callback) override;
 
   api::BluetoothAdapter& GetBluetoothAdapter() override;
+  std::string GetFastInitAdapterPath() const {
+    return fast_init_adapter_ ? std::string(fast_init_adapter_->GetObjectPath())
+                              : std::string();
+  }
   nearby::api::FastInitBleBeacon& GetFastInitBleBeacon() override;
   nearby::api::FastInitiationManager& GetFastInitiationManager() override;
   std::unique_ptr<nearby::api::SystemInfo> CreateSystemInfo() override;

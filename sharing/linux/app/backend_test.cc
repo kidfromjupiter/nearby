@@ -48,6 +48,26 @@ class BackendTestPeer {
     backend.OnReceiveTimeout();
   }
 
+  static void Sleep(Backend& backend, bool sleeping) {
+    backend.OnPrepareForSleep(sleeping);
+  }
+
+  static void Power(Backend& backend, bool powered) {
+    backend.OnAdapterPropertiesChanged("org.bluez.Adapter1",
+                                       {{"Powered", powered}}, {});
+  }
+
+  static void ExpireRecovery(Backend& backend, int delay = 500) {
+    ASSERT_TRUE(backend.scan_recovery_timer_.isActive());
+    EXPECT_EQ(backend.scan_recovery_timer_.interval(), delay);
+    backend.scan_recovery_timer_.stop();
+    backend.MaybeStartFastInitiationScanning();
+  }
+
+  static bool RecoveryPending(Backend& backend) {
+    return backend.scan_recovery_timer_.isActive();
+  }
+
   static void ExpireIncomingOffer(Backend& backend, int64_t share_target_id) {
     backend.OnIncomingOfferTimeout(share_target_id);
   }
@@ -132,7 +152,6 @@ class TestSharingService final : public nearby::sharing::NearbySharingService {
     std::move(callback)(StatusCodes::kOk);
   }
   std::string Dump() const override { return {}; }
-  void UpdateFilePathsInProgress(bool) override {}
   nearby::sharing::NearbyShareSettings* GetSettings() override {
     return nullptr;
   }
@@ -180,6 +199,9 @@ class TestSharingService final : public nearby::sharing::NearbySharingService {
 class TestFastInitiationManager final
     : public nearby::api::FastInitiationManager {
  public:
+  int starts = 0;
+  int stops = 0;
+  bool unavailable = false;
   void StartAdvertising(nearby::api::FastInitBleBeacon::FastInitType,
                         std::function<void()> callback,
                         std::function<void(Error)>) override {
@@ -191,12 +213,18 @@ class TestFastInitiationManager final
   void StartScanning(std::function<void()> discovered_callback,
                      std::function<void()> not_discovered_callback,
                      std::function<void(Error)> error_callback) override {
+    ++starts;
+    if (unavailable) {
+      error_callback(Error::kBluetoothRadioUnavailable);
+      return;
+    }
     discovered_callback_ = std::move(discovered_callback);
     not_discovered_callback_ = std::move(not_discovered_callback);
     error_callback_ = std::move(error_callback);
     is_scanning_ = true;
   }
   void StopScanning(std::function<void()> callback) override {
+    ++stops;
     stopped_callback_ = std::move(callback);
     is_scanning_ = false;
   }
@@ -254,6 +282,119 @@ TEST_F(BackendFastInitiationTest, StartupScansWithoutReceiving) {
   EXPECT_TRUE(fast_init_manager_.IsScanning());
   EXPECT_TRUE(BackendTestPeer::IsIdle(*backend_));
   EXPECT_FALSE(BackendTestPeer::IsReceiveTimerActive(*backend_));
+}
+
+TEST_F(BackendFastInitiationTest, ResumeWaitsForStopAndDropsOldCallbacks) {
+  fast_init_manager_.FireDiscovered();
+  fast_init_manager_.FireError(nearby::api::FastInitiationManager::Error::kUnknown);
+  BackendTestPeer::Sleep(*backend_, true);
+  EXPECT_FALSE(fast_init_manager_.IsScanning());
+  BackendTestPeer::Sleep(*backend_, false);
+  BackendTestPeer::Sleep(*backend_, false);
+  BackendTestPeer::ExpireRecovery(*backend_);
+  EXPECT_EQ(fast_init_manager_.starts, 1);
+  fast_init_manager_.CompleteStop();
+  DrainEvents();
+  EXPECT_EQ(fast_init_manager_.stops, 1);
+  EXPECT_EQ(fast_init_manager_.starts, 2);
+  EXPECT_TRUE(BackendTestPeer::IsIdle(*backend_));
+  fast_init_manager_.FireDiscovered();
+  DrainEvents();
+  EXPECT_TRUE(BackendTestPeer::IsReceiving(*backend_));
+}
+
+TEST_F(BackendFastInitiationTest, ResumeRefreshesStaleScanAndRetries) {
+  BackendTestPeer::Sleep(*backend_, false);
+  fast_init_manager_.CompleteStop();
+  DrainEvents();
+  fast_init_manager_.unavailable = true;
+  for (int delay : {500, 1000, 2000, 4000, 8000}) {
+    BackendTestPeer::ExpireRecovery(*backend_, delay);
+    DrainEvents();
+    EXPECT_TRUE(BackendTestPeer::IsIdle(*backend_));
+  }
+  EXPECT_FALSE(BackendTestPeer::RecoveryPending(*backend_));
+  EXPECT_TRUE(BackendTestPeer::IsMonitoringRequested(*backend_));
+  fast_init_manager_.unavailable = false;
+  BackendTestPeer::Power(*backend_, true);
+  BackendTestPeer::ExpireRecovery(*backend_);
+  EXPECT_TRUE(fast_init_manager_.IsScanning());
+}
+
+TEST_F(BackendFastInitiationTest, BluetoothToggleRestartsOnce) {
+  BackendTestPeer::Power(*backend_, false);
+  fast_init_manager_.CompleteStop();
+  DrainEvents();
+  EXPECT_FALSE(fast_init_manager_.IsScanning());
+  BackendTestPeer::Power(*backend_, true);
+  BackendTestPeer::Power(*backend_, true);
+  BackendTestPeer::ExpireRecovery(*backend_);
+  BackendTestPeer::Power(*backend_, true);
+  EXPECT_FALSE(BackendTestPeer::RecoveryPending(*backend_));
+  EXPECT_EQ(fast_init_manager_.starts, 2);
+}
+
+TEST_F(BackendFastInitiationTest, ResumeDuringFallbackKeepsMonitoring) {
+  fast_init_manager_.StopScanning(nullptr);
+  fast_init_manager_.FireError(
+      nearby::api::FastInitiationManager::Error::kBluetoothRadioUnavailable);
+  DrainEvents();
+  ASSERT_TRUE(BackendTestPeer::IsReceiving(*backend_));
+  BackendTestPeer::Sleep(*backend_, true);
+  BackendTestPeer::Sleep(*backend_, false);
+  BackendTestPeer::ExpireReceiveWindow(*backend_);
+  DrainEvents();
+  BackendTestPeer::ExpireRecovery(*backend_);
+  EXPECT_TRUE(fast_init_manager_.IsScanning());
+}
+
+TEST_F(BackendFastInitiationTest, DelayedPowerOnShortensRetryDelay) {
+  BackendTestPeer::Sleep(*backend_, false);
+  fast_init_manager_.CompleteStop();
+  DrainEvents();
+  fast_init_manager_.unavailable = true;
+  BackendTestPeer::ExpireRecovery(*backend_);
+  DrainEvents();
+  fast_init_manager_.unavailable = false;
+  BackendTestPeer::Power(*backend_, true);
+  BackendTestPeer::ExpireRecovery(*backend_);
+  EXPECT_TRUE(fast_init_manager_.IsScanning());
+}
+
+TEST_F(BackendFastInitiationTest, RecoveryWaitsForReceiveWindow) {
+  fast_init_manager_.FireDiscovered();
+  DrainEvents();
+  BackendTestPeer::Sleep(*backend_, true);
+  fast_init_manager_.CompleteStop();
+  DrainEvents();
+  BackendTestPeer::Sleep(*backend_, false);
+  BackendTestPeer::ExpireRecovery(*backend_);
+  EXPECT_TRUE(BackendTestPeer::IsReceiving(*backend_));
+  EXPECT_FALSE(fast_init_manager_.IsScanning());
+  BackendTestPeer::ExpireReceiveWindow(*backend_);
+  DrainEvents();
+  EXPECT_TRUE(fast_init_manager_.IsScanning());
+}
+
+TEST_F(BackendFastInitiationTest, DiscoveryTakesOverPendingRecoveryStop) {
+  BackendTestPeer::Sleep(*backend_, false);
+  backend_->startDiscovery();
+  fast_init_manager_.CompleteStop();
+  DrainEvents();
+  BackendTestPeer::Power(*backend_, true);
+  EXPECT_TRUE(BackendTestPeer::IsDiscovering(*backend_));
+  EXPECT_FALSE(BackendTestPeer::RecoveryPending(*backend_));
+  EXPECT_EQ(fast_init_manager_.starts, 1);
+}
+
+TEST_F(BackendFastInitiationTest, ShutdownCancelsRecovery) {
+  BackendTestPeer::Sleep(*backend_, false);
+  backend_->shutdown();
+  fast_init_manager_.CompleteStop();
+  BackendTestPeer::Power(*backend_, true);
+  DrainEvents();
+  EXPECT_FALSE(BackendTestPeer::RecoveryPending(*backend_));
+  EXPECT_EQ(fast_init_manager_.starts, 1);
 }
 
 TEST_F(BackendFastInitiationTest, PresenceOpensTimedReceiveWindow) {

@@ -63,6 +63,7 @@ qt_cc_library(
         "//sharing/proto:enums_cc_proto",
         "@com_google_absl//absl/time",
         "@rules_qt//:qt_core",
+        "@rules_qt//:qt_dbus",
         "@rules_qt//:qt_hdrs",
         "@rules_qt//:qt_qml",
         "@rules_qt//:qt_qml_meta",
