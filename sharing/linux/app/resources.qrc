@@ -9,6 +9,8 @@
     <file>ShareTarget.qml</file>
     <file>SearchingDevices.qml</file>
     <file>IncomingShare.qml</file>
+    <file>IncomingActionButton.qml</file>
+    <file>ReceivedTextCard.qml</file>
     <file>TransferCard.qml</file>
     <file>Targets.qml</file>
     <file>googlesans_var.ttf</file>

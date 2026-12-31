@@ -1,6 +1,7 @@
 #include "sharing/linux/app/application_controller.h"
 
 #include <QApplication>
+#include <QClipboard>
 #include <QDBusConnection>
 #include <QDBusInterface>
 #include <QDBusReply>
@@ -163,6 +164,10 @@ void ApplicationController::AttachWindow(QObject* root_object) {
     pending_activation_ = false;
     ShowWindow();
   }
+}
+
+void ApplicationController::copyText(const QString& text) {
+  application_.clipboard()->setText(text);
 }
 
 void ApplicationController::ShowWindow() {

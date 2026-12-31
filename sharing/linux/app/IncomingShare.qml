@@ -22,6 +22,7 @@ Rectangle {
     property int transferredAttachmentsCount: 0
     property var totalBytes: 0
     property var transferredBytes: 0
+    property list<string> receivedTexts: []
 
     signal returnHomeRequested()
 
@@ -93,8 +94,22 @@ Rectangle {
         return direction === "send" ? "Starting send" : "Preparing transfer"
     }
 
+    Loader {
+        id: textResult
+        active: root.direction === "receive" && root.status === "kComplete"
+                && root.receivedTexts.length > 0
+        anchors.centerIn: parent
+        width: Math.min(parent.width * 0.9, 700)
+        height: Math.min(parent.height * 0.9, 460)
+        sourceComponent: ReceivedTextCard {
+            texts: root.receivedTexts
+            sender: root.targetname
+            onReturnHomeRequested: root.returnHomeRequested()
+        }
+    }
+
     TransferCard {
-        visible: root.transferring
+        visible: root.transferring && !textResult.active
         anchors.centerIn: parent
         width: Math.min(parent.width * 0.9, 700)
         height: 212
@@ -177,52 +192,16 @@ Rectangle {
             }
 
             RowLayout {
-                Button {
-                    id: cancelbutton
-                    Layout.fillWidth: true
+                IncomingActionButton {
                     text: "Reject"
+                    normalColor: "#6EA7B6"
+                    hoverColor: "#db1e1e"
                     onClicked: backend.reject(root.shareTargetId)
-
-                    contentItem: Text {
-                        text: cancelbutton.text
-                        font.pointSize: 14
-                        font.weight: 600
-                        color: "white"
-                        horizontalAlignment: Text.AlignHCenter
-                        verticalAlignment: Text.AlignVCenter
-                    }
-
-                    background: Rectangle {
-                        implicitHeight: 46
-                        radius: 12
-                        color: cancelbutton.hovered ? "#db1e1e" : "#6EA7B6"
-                        border.color: "#91C8DE"
-                        border.width: 1
-                    }
                 }
 
-                Button {
-                    id: acceptButton
-                    Layout.fillWidth: true
+                IncomingActionButton {
                     text: "Accept"
                     onClicked: backend.accept(root.shareTargetId)
-
-                    contentItem: Text {
-                        text: acceptButton.text
-                        font.pointSize: 14
-                        font.weight: 600
-                        color: "white"
-                        horizontalAlignment: Text.AlignHCenter
-                        verticalAlignment: Text.AlignVCenter
-                    }
-
-                    background: Rectangle {
-                        implicitHeight: 46
-                        radius: 12
-                        color: acceptButton.hovered ? "#195871" : "#06384C"
-                        border.color: "#91C8DE"
-                        border.width: 1
-                    }
                 }
             }
         }

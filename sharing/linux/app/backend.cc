@@ -231,6 +231,7 @@ QHash<int, QByteArray> ShareTransferModel::roleNames() const {
       {IsFinalStatusRole, "isFinalStatus"},
       {AwaitingLocalConfirmationRole, "awaitingLocalConfirmation"},
       {LocalPathRole, "localPath"},
+      {ReceivedTextsRole, "receivedTexts"},
   };
 }
 
@@ -246,13 +247,15 @@ void ShareTransferModel::ApplyTarget(const ShareTarget& target) {
 void ShareTransferModel::ApplyTransfer(bool receive_mode,
                                        const ShareTarget& target,
                                        const TransferMetadata& transfer,
-                                       int64_t total_bytes) {
+                                       int64_t total_bytes,
+                                       QStringList received_texts) {
   int row = IndexOf(target.id);
   if (row < 0) {
     row = static_cast<int>(transfers_.size());
     beginInsertRows(QModelIndex(), row, row);
     transfers_.push_back(
-        Row{target.id, receive_mode, target, transfer, total_bytes, {}});
+        Row{target.id, receive_mode, target, transfer, total_bytes, {},
+            std::move(received_texts)});
     endInsertRows();
     return;
   }
@@ -261,7 +264,17 @@ void ShareTransferModel::ApplyTransfer(bool receive_mode,
   transfers_[row].target = target;
   transfers_[row].transfer = transfer;
   transfers_[row].total_bytes = total_bytes;
+  transfers_[row].received_texts = std::move(received_texts);
   EmitRowChanged(row);
+}
+
+void ShareTransferModel::ClearReceivedTexts() {
+  for (int row = 0; row < rowCount(); ++row) {
+    if (!transfers_[row].received_texts.isEmpty()) {
+      transfers_[row].received_texts.clear();
+      emit dataChanged(index(row), index(row), {ReceivedTextsRole});
+    }
+  }
 }
 
 void ShareTransferModel::PrepareOutgoingTransfer(
@@ -285,6 +298,7 @@ void ShareTransferModel::PrepareOutgoingTransfer(
   transfers_[row].transfer.reset();
   transfers_[row].total_bytes = 0;
   transfers_[row].local_path = local_path;
+  transfers_[row].received_texts.clear();
   EmitRowChanged(row);
 }
 
@@ -337,6 +351,8 @@ QVariant ShareTransferModel::DataForRow(const Row& row, int role) const {
                  TransferMetadata::Status::kAwaitingLocalConfirmation;
     case LocalPathRole:
       return row.local_path;
+    case ReceivedTextsRole:
+      return row.received_texts;
     default:
       return {};
   }
@@ -348,7 +364,7 @@ void ShareTransferModel::EmitRowChanged(int row) {
       {IdRole, DirectionRole, DeviceNameRole, StatusRole, ProgressRole,
        TransferredBytesRole, TotalBytesRole, TotalAttachmentsCountRole,
        TransferredAttachmentsCountRole, IsFinalStatusRole,
-       AwaitingLocalConfirmationRole, LocalPathRole});
+       AwaitingLocalConfirmationRole, LocalPathRole, ReceivedTextsRole});
 }
 
 void Backend::TransferCallback::OnTransferUpdate(
@@ -438,6 +454,7 @@ QString Backend::hostname() const {
 }
 
 void Backend::startReceive() {
+  transfers_.ClearReceivedTexts();
   if (service_ == nullptr || shutting_down_) {
     return;
   }
@@ -445,6 +462,7 @@ void Backend::startReceive() {
 }
 
 void Backend::startDiscovery() {
+  transfers_.ClearReceivedTexts();
   if (service_ == nullptr || shutting_down_) {
     return;
   }
@@ -577,15 +595,30 @@ void Backend::OnTransferUpdate(
     const TransferMetadata& transfer) {
   const int64_t total_bytes = attachments.GetTotalAttachmentsSize();
   const int attachment_count = attachments.GetAttachmentCount();
+  // The attachment container belongs to the session, not the queued Qt task.
+  QStringList texts;
+  if (receive_mode && transfer.status() == TransferMetadata::Status::kComplete) {
+    for (const auto& attachment : attachments.GetTextAttachments()) {
+      const auto body = attachment.text_body();
+      if (!body.empty()) {
+        texts.append(QString::fromUtf8(body.data(), body.size()));
+      }
+    }
+  }
   QPointer<Backend> backend(this);
   PostStatus(this, [backend, receive_mode, target, transfer, total_bytes,
-                    attachment_count]() {
+                    attachment_count, texts = std::move(texts)]() {
     if (!backend || backend->shutting_down_) {
       return;
     }
     backend->targets_.ApplyTarget(target);
+    if (!texts.isEmpty() ||
+        (receive_mode && transfer.status() ==
+                             TransferMetadata::Status::kAwaitingLocalConfirmation)) {
+      backend->transfers_.ClearReceivedTexts();
+    }
     backend->transfers_.ApplyTransfer(receive_mode, target, transfer,
-                                      total_bytes);
+                                      total_bytes, texts);
     if (!transfer.is_final_status()) {
       backend->finished_transfer_ids_.remove(target.id);
     }
@@ -607,6 +640,9 @@ void Backend::OnTransferUpdate(
     if (transfer.is_final_status() &&
         !backend->finished_transfer_ids_.contains(target.id)) {
       backend->finished_transfer_ids_.insert(target.id);
+      if (!texts.isEmpty()) {
+        emit backend->receivedTextReady(target.id);
+      }
       emit backend->transferFinished(
           target.id, receive_mode, ToQString(target.device_name),
           ToQString(TransferMetadata::StatusToString(transfer.status())));

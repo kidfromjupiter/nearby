@@ -13,6 +13,7 @@
 #include <QObject>
 #include <QSet>
 #include <QString>
+#include <QStringList>
 #include <QTimer>
 #include <QVariantMap>
 
@@ -76,6 +77,7 @@ class ShareTransferModel : public QAbstractListModel {
     IsFinalStatusRole,
     AwaitingLocalConfirmationRole,
     LocalPathRole,
+    ReceivedTextsRole,
   };
 
   explicit ShareTransferModel(QObject* parent = nullptr);
@@ -86,7 +88,9 @@ class ShareTransferModel : public QAbstractListModel {
 
   void ApplyTarget(const ShareTarget& target);
   void ApplyTransfer(bool receive_mode, const ShareTarget& target,
-                     const TransferMetadata& transfer, int64_t total_bytes);
+                     const TransferMetadata& transfer, int64_t total_bytes,
+                     QStringList received_texts);
+  void ClearReceivedTexts();
   void PrepareOutgoingTransfer(int64_t target_id, const QString& local_path,
                                const std::optional<ShareTarget>& target);
 
@@ -98,6 +102,7 @@ class ShareTransferModel : public QAbstractListModel {
     std::optional<TransferMetadata> transfer;
     int64_t total_bytes = 0;
     QString local_path;
+    QStringList received_texts;
   };
 
   int IndexOf(int64_t target_id) const;
@@ -133,6 +138,7 @@ class Backend : public QObject,
 
  signals:
   void incomingTransfer(qint64 share_target_id);
+  void receivedTextReady(qint64 share_target_id);
   void incomingOffer(qint64 share_target_id, QString device_name,
                      int attachment_count, qint64 total_bytes);
   void incomingOfferResolved(qint64 share_target_id);

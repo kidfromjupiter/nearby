@@ -501,6 +501,76 @@ TEST_F(BackendFastInitiationTest, IncomingOfferTimeoutRejectsExactlyOnce) {
   EXPECT_EQ(service_.last_rejected_target(), target.id);
 }
 
+TEST_F(BackendFastInitiationTest, OnlyCompletedTextIsAvailableUntilHome) {
+  using namespace nearby::sharing;
+  fast_init_manager_.FireDiscovered();
+  DrainEvents();
+  ShareTarget target;
+  target.id = 17;
+  auto attachments = AttachmentContainer::Builder()
+                         .AddFileAttachment(FileAttachment(
+                             42, 1024, "photo.jpg", "image/jpeg",
+                             service::proto::FileMetadata::IMAGE))
+                         .AddTextAttachment(TextAttachment(
+                             service::proto::TextMetadata::TEXT,
+                             "  hello\n世界 🌍 ", "title", std::nullopt))
+                         .AddTextAttachment(TextAttachment(
+                             service::proto::TextMetadata::URL,
+                             "https://example.org", "link", std::nullopt))
+                         .Build();
+  auto* model = backend_->transfers();
+  const auto texts = [model]() {
+    return model->data(model->index(0), ShareTransferModel::ReceivedTextsRole)
+        .toStringList();
+  };
+  qint64 ready = 0;
+  QObject::connect(backend_.get(), &Backend::receivedTextReady,
+                   [&ready](qint64 id) { ready = id; });
+  service_.FireReceiveTransferUpdate(
+      target, *attachments,
+      TransferMetadataBuilder()
+          .set_status(TransferMetadata::Status::kAwaitingLocalConfirmation)
+          .build());
+  DrainEvents();
+  EXPECT_TRUE(texts().isEmpty());
+  EXPECT_EQ(ready, 0);
+  service_.FireReceiveTransferUpdate(
+      target, *attachments,
+      TransferMetadataBuilder()
+          .set_status(TransferMetadata::Status::kComplete)
+          .build());
+  attachments.reset();
+  DrainEvents();
+  EXPECT_EQ(ready, target.id);
+  EXPECT_EQ(texts(), (QStringList{"  hello\n世界 🌍 ", "https://example.org"}));
+  backend_->startReceive();
+  EXPECT_TRUE(texts().isEmpty());
+}
+
+TEST_F(BackendFastInitiationTest, UnsuccessfulTransfersNeverExposeText) {
+  using namespace nearby::sharing;
+  auto attachments = AttachmentContainer::Builder()
+                         .AddTextAttachment(TextAttachment(
+                             service::proto::TextMetadata::TEXT,
+                             "private", "title", std::nullopt))
+                         .Build();
+  ShareTarget target;
+  target.id = 24;
+  for (auto status : {TransferMetadata::Status::kFailed,
+                      TransferMetadata::Status::kRejected,
+                      TransferMetadata::Status::kCancelled}) {
+    fast_init_manager_.FireNotDiscovered();
+    fast_init_manager_.FireDiscovered();
+    DrainEvents();
+    service_.FireReceiveTransferUpdate(
+        target, *attachments, TransferMetadataBuilder().set_status(status).build());
+    DrainEvents();
+    auto* model = backend_->transfers();
+    EXPECT_TRUE(model->data(model->index(0), ShareTransferModel::ReceivedTextsRole)
+                    .toStringList().isEmpty());
+  }
+}
+
 TEST_F(BackendFastInitiationTest, FinalReceiveRestartsMonitoring) {
   fast_init_manager_.FireDiscovered();
   DrainEvents();

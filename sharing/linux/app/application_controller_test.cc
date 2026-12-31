@@ -1,6 +1,10 @@
 #include "sharing/linux/app/application_controller.h"
 
 #include <QApplication>
+#include <QClipboard>
+#include <QQmlComponent>
+#include <QQmlContext>
+#include <QQmlEngine>
 #include <QQuickWindow>
 
 #include "gtest/gtest.h"
@@ -37,18 +41,56 @@ class ApplicationControllerTestPeer {
   }
 };
 
+int main(int argc, char** argv) {
+  testing::InitGoogleTest(&argc, argv);
+  // Destroy the application before Qt's global QML state is torn down.
+  QApplication application(argc, argv);
+  return RUN_ALL_TESTS();
+}
+
 namespace {
 
-QApplication& TestApplication() {
-  static int argc = 1;
-  static char application_name[] = "application_controller_test";
-  static char* argv[] = {application_name, nullptr};
-  static QApplication application(argc, argv);
-  return application;
+TEST(ApplicationControllerTest, ReceivedTextCopiesOnlyOnRequest) {
+  ApplicationController controller(*qApp);
+  QQmlEngine engine;
+  engine.rootContext()->setContextProperty("appController", &controller);
+  QQmlComponent component(&engine, QUrl("qrc:/IncomingShare.qml"));
+  ASSERT_TRUE(component.isReady()) << component.errorString().toStdString();
+  const QString first = QStringLiteral("  <b>hello</b>\n世界 🌍  ");
+  const QString second =
+      QStringLiteral("https://example.org/") + QString(4000, 'x');
+  auto* clipboard = QApplication::clipboard();
+  clipboard->setText("unchanged");
+  std::unique_ptr<QObject> view(component.createWithInitialProperties({
+      {"width", 340}, {"height", 480}, {"status", "kComplete"},
+      {"isFinalStatus", true}, {"receivedTexts", QStringList{first, second}}}));
+  ASSERT_NE(view, nullptr) << component.errorString().toStdString();
+  QObject* body = view->findChild<QObject*>("receivedText");
+  QObject* copy = view->findChild<QObject*>("copyText");
+  QObject* next = view->findChild<QObject*>("nextText");
+  ASSERT_TRUE(body && copy && next);
+  EXPECT_EQ(body->property("text").toString(), first);
+  EXPECT_TRUE(body->property("readOnly").toBool());
+  EXPECT_EQ(clipboard->text(), "unchanged");
+  ASSERT_TRUE(QMetaObject::invokeMethod(body, "select", Q_ARG(int, 5),
+                                        Q_ARG(int, 10)));
+  ASSERT_TRUE(QMetaObject::invokeMethod(body, "copy"));
+  EXPECT_EQ(clipboard->text(), "hello");
+  ASSERT_TRUE(QMetaObject::invokeMethod(copy, "clicked"));
+  EXPECT_EQ(clipboard->text(), first);
+  EXPECT_EQ(copy->property("text").toString(), "Copied!");
+  ASSERT_TRUE(QMetaObject::invokeMethod(next, "clicked"));
+  EXPECT_EQ(copy->property("text").toString(), "Copy");
+  EXPECT_EQ(body->property("text").toString(), second);
+  ASSERT_TRUE(QMetaObject::invokeMethod(copy, "clicked"));
+  EXPECT_EQ(clipboard->text(), second);
+  ASSERT_TRUE(view->setProperty("receivedTexts", QStringList{}));
+  QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+  EXPECT_EQ(view->findChild<QObject*>("receivedText"), nullptr);
 }
 
 TEST(ApplicationControllerTest, NativeActionsRouteToTransfer) {
-  ApplicationController controller(TestApplication());
+  ApplicationController controller(*qApp);
   qint64 accepted_target = 0;
   qint64 rejected_target = 0;
   QObject::connect(&controller, &ApplicationController::acceptRequested,
@@ -70,7 +112,7 @@ TEST(ApplicationControllerTest, NativeActionsRouteToTransfer) {
 }
 
 TEST(ApplicationControllerTest, DismissalDoesNotResolveTransfer) {
-  ApplicationController controller(TestApplication());
+  ApplicationController controller(*qApp);
   int responses = 0;
   QObject::connect(&controller, &ApplicationController::acceptRequested,
                    [&responses](qint64) { ++responses; });
@@ -85,7 +127,7 @@ TEST(ApplicationControllerTest, DismissalDoesNotResolveTransfer) {
 }
 
 TEST(ApplicationControllerTest, DefaultActionShowsWindow) {
-  ApplicationController controller(TestApplication());
+  ApplicationController controller(*qApp);
   QQuickWindow window;
   window.hide();
   controller.AttachWindow(&window);
@@ -98,7 +140,7 @@ TEST(ApplicationControllerTest, DefaultActionShowsWindow) {
 }
 
 TEST(ApplicationControllerTest, MissingNotificationActionsShowsWindow) {
-  ApplicationController controller(TestApplication());
+  ApplicationController controller(*qApp);
   QQuickWindow window;
   window.hide();
   controller.AttachWindow(&window);

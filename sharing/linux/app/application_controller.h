@@ -29,6 +29,7 @@ class ApplicationController : public QObject {
   void InitializeTray();
   void SetBackend(Backend* backend);
   void AttachWindow(QObject* root_object);
+  Q_INVOKABLE void copyText(const QString& text);
 
   bool closeToTray() const { return close_to_tray_; }
 

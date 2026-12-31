@@ -151,6 +151,7 @@ cp -aL \
 # decoration, and buffer integrations dynamically.
 readonly PLUGIN_CATEGORIES=(
   platforms
+  platformthemes
   imageformats
   xcbglintegrations
   wayland-decoration-client
@@ -170,6 +171,10 @@ for plugin in \
     "$QT_ROOT/plugins/platforms/$plugin" \
     "$APPDIR/usr/lib/qt6/plugins/platforms/"
 done
+
+cp -aL \
+  "$QT_ROOT/plugins/platformthemes/libqxdgdesktopportal.so" \
+  "$APPDIR/usr/lib/qt6/plugins/platformthemes/"
 
 cp -aL \
   "$QT_ROOT/plugins/imageformats/libqsvg.so" \
@@ -253,22 +258,7 @@ printf '%s\n' \
   'Qml2Imports=lib/qt6/qml' \
   >"$APPDIR/usr/bin/qt.conf"
 
-printf '%s\n' \
-  '#!/bin/sh' \
-  'set -eu' \
-  '' \
-  'HERE=$(CDPATH= cd -- "$(dirname -- "$(readlink -f -- "$0")")" && pwd)' \
-  '' \
-  'export LD_LIBRARY_PATH="$HERE/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"' \
-  'export QT_PLUGIN_PATH="$HERE/usr/lib/qt6/plugins"' \
-  'export QT_QPA_PLATFORM_PLUGIN_PATH="$HERE/usr/lib/qt6/plugins/platforms"' \
-  'export QML_IMPORT_PATH="$HERE/usr/lib/qt6/qml"' \
-  'export QML2_IMPORT_PATH="$HERE/usr/lib/qt6/qml"' \
-  'export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-wayland;xcb}"' \
-  '' \
-  'exec "$HERE/usr/bin/quickshare" "$@"' \
-  >"$APPDIR/AppRun"
-chmod 0755 "$APPDIR/AppRun"
+install -m 0755 "$WORKSPACE_ROOT/sharing/linux/app/packaging/AppRun" "$APPDIR/AppRun"
 
 # Fail on an absent dependency, a symbol-version mismatch, or any Qt library
 # resolved from the host.
@@ -298,18 +288,15 @@ done < <(find "$APPDIR" -type l -print0)
 ((audit_failed == 0)) || exit 1
 
 # Validate the deployed QML import graph independently of the Nearby backend,
-# which requires access to the system D-Bus and Bluetooth services. A qt.conf
-# beside this temporary copy makes the QML tool use only the staged AppDir.
+# which requires access to the system D-Bus and Bluetooth services. Run the
+# QML tool through the packaged launcher to test its theme override as well.
 readonly QML_TEST_DIR="$STAGE/qml-test"
 readonly QML_SMOKE_LOG="$STAGE/qml-smoke-test.log"
-mkdir -p "$QML_TEST_DIR"
-install -m 0755 "$QML_TOOL" "$QML_TEST_DIR/qml"
-printf '%s\n' \
-  '[Paths]' \
-  "Prefix=$APPDIR/usr" \
-  'Plugins=lib/qt6/plugins' \
-  'Qml2Imports=lib/qt6/qml' \
-  >"$QML_TEST_DIR/qt.conf"
+mkdir -p "$QML_TEST_DIR/usr/bin"
+cp "$APPDIR/AppRun" "$QML_TEST_DIR/"
+ln -s "$APPDIR/usr/lib" "$QML_TEST_DIR/usr/lib"
+cp "$APPDIR/usr/bin/qt.conf" "$QML_TEST_DIR/usr/bin/"
+install -m 0755 "$QML_TOOL" "$QML_TEST_DIR/usr/bin/quickshare"
 printf '%s\n' \
   'import QtCore' \
   'import QtQuick' \
@@ -320,18 +307,19 @@ printf '%s\n' \
   'import Qt.labs.platform as Labs' \
   'ApplicationWindow {' \
   '    visible: false' \
+  '    Labs.FileDialog {}' \
   '    Component.onCompleted: Qt.quit()' \
   '}' \
   >"$QML_TEST_DIR/smoke.qml"
 
 set +e
 env \
-  LD_LIBRARY_PATH="$APPDIR/usr/lib:$QT_DISTRIBUTION/lib" \
+  LD_LIBRARY_PATH="$QT_DISTRIBUTION/lib" \
   QT_QPA_PLATFORM=offscreen \
+  QT_QPA_PLATFORMTHEME=qt5ct \
   QT_DEBUG_PLUGINS=1 \
   QML_IMPORT_TRACE=1 \
-  timeout 15s "$QML_TEST_DIR/qml" \
-  -I "$APPDIR/usr/lib/qt6/qml" \
+  timeout 15s "$QML_TEST_DIR/AppRun" \
   "$QML_TEST_DIR/smoke.qml" \
   >"$QML_SMOKE_LOG" 2>&1
 qml_smoke_status=$?
@@ -341,6 +329,16 @@ if [[ "$qml_smoke_status" -ne 0 ]]; then
   echo "QML import smoke test failed with status $qml_smoke_status" >&2
   tail -n 100 "$QML_SMOKE_LOG" >&2
   exit "$qml_smoke_status"
+fi
+
+# Qt may log either the symlink path or its resolved AppDir path.
+readonly PORTAL_PLUGIN="usr/lib/qt6/plugins/platformthemes/libqxdgdesktopportal.so"
+if ! grep -Fq \
+  -e "\"$APPDIR/$PORTAL_PLUGIN\" loaded library" \
+  -e "\"$QML_TEST_DIR/$PORTAL_PLUGIN\" loaded library" "$QML_SMOKE_LOG"; then
+  echo "QML smoke test did not load the bundled portal theme" >&2
+  grep -F platformthemes "$QML_SMOKE_LOG" >&2 || true
+  exit 1
 fi
 
 # The complete application smoke test is opt-in because its Nearby backend

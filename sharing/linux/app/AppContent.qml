@@ -19,6 +19,11 @@ RowLayout {
     Connections {
         target: backend
 
+        function onReceivedTextReady(share_target_id) {
+            topLayout.selectedTransferId = share_target_id;
+            topLayout.currentIndex = 2;
+        }
+
         function onIncomingTransfer(share_target_id) {
             console.log("Getting incoming share");
             console.log("selected transfer: " + share_target_id)
@@ -124,6 +129,7 @@ RowLayout {
                         shareTargetId: model.transferId
                         direction: model.direction
                         filename: model.localPath
+                        receivedTexts: model.receivedTexts
                         targetname: model.deviceName
                         progressValue: model.progress
                         status: model.status

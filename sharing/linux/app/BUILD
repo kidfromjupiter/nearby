@@ -34,6 +34,8 @@ qt_resource_via_qrc(
         "SearchingDevices.qml",
         "Targets.qml",
         "IncomingShare.qml",
+        "IncomingActionButton.qml",
+        "ReceivedTextCard.qml",
         "TransferCard.qml",
         "googlesans_var.ttf",
         "icons/file.svg",
@@ -92,7 +94,8 @@ qt_cc_test(
     env = {"QT_QPA_PLATFORM": "offscreen"},
     deps = [
         ":application_controller",
-        "@com_google_googletest//:gtest_main",
+        ":app_resources",
+        "@com_google_googletest//:gtest",
         "@rules_qt//:qt_core",
         "@rules_qt//:qt_gui",
         "@rules_qt//:qt_hdrs",
